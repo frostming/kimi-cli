@@ -6,6 +6,18 @@ from typing import Any
 
 import acp  # pyright: ignore[reportMissingTypeStubs]
 import streamingjson  # pyright: ignore[reportMissingTypeStubs]
+from acp.schema import (
+    AudioContentBlock,
+    ClientCapabilities,
+    EmbeddedResourceContentBlock,
+    HttpMcpServer,
+    ImageContentBlock,
+    Implementation,
+    ResourceContentBlock,
+    SseMcpServer,
+    StdioMcpServer,
+    TextContentBlock,
+)
 from kosong.chat_provider import ChatProviderError
 from kosong.message import (
     ContentPart,
@@ -73,70 +85,104 @@ class _RunState:
 class ACPAgent:
     """Implementation of the ACP Agent protocol."""
 
-    def __init__(self, soul: Soul, connection: acp.AgentSideConnection):
+    connection: acp.Client
+
+    def __init__(self, soul: Soul):
         self.soul = soul
-        self.connection = connection
         self.session_id: str | None = None
         self.run_state: _RunState | None = None
 
-    async def initialize(self, params: acp.InitializeRequest) -> acp.InitializeResponse:
+    def on_connect(self, conn: acp.Client) -> None:
+        self.connection = conn
+
+    async def initialize(
+        self,
+        protocol_version: int,
+        client_capabilities: ClientCapabilities | None = None,
+        client_info: Implementation | None = None,
+        **kwargs: Any,
+    ) -> acp.InitializeResponse:
         """Handle initialize request."""
         logger.info(
             "ACP server initialized with protocol version: {version}",
-            version=params.protocolVersion,
+            version=protocol_version,
         )
 
         return acp.InitializeResponse(
-            protocolVersion=params.protocolVersion,
-            agentCapabilities=acp.schema.AgentCapabilities(
-                loadSession=False,
-                promptCapabilities=acp.schema.PromptCapabilities(
-                    embeddedContext=False, image=False, audio=False
+            protocol_version=protocol_version,
+            agent_capabilities=acp.schema.AgentCapabilities(
+                load_session=False,
+                prompt_capabilities=acp.schema.PromptCapabilities(
+                    embedded_context=False, image=False, audio=False
                 ),
             ),
-            authMethods=[],
+            auth_methods=[],
         )
 
-    async def authenticate(self, params: acp.AuthenticateRequest) -> None:
+    async def authenticate(self, method_id: str, **kwargs: Any) -> acp.AuthenticateResponse | None:
         """Handle authenticate request."""
-        logger.info("Authenticate with method: {method}", method=params.methodId)
+        logger.info("Authenticate with method: {method}", method=method_id)
 
-    async def newSession(self, params: acp.NewSessionRequest) -> acp.NewSessionResponse:
+    async def new_session(
+        self,
+        cwd: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | StdioMcpServer],
+        **kwargs: Any,
+    ) -> acp.NewSessionResponse:
         """Handle new session request."""
         self.session_id = f"sess_{uuid.uuid4().hex[:16]}"
-        logger.info("Created session {id} with cwd: {cwd}", id=self.session_id, cwd=params.cwd)
-        return acp.NewSessionResponse(sessionId=self.session_id)
+        logger.info("Created session {id} with cwd: {cwd}", id=self.session_id, cwd=cwd)
+        return acp.NewSessionResponse(session_id=self.session_id)
 
-    async def loadSession(self, params: acp.LoadSessionRequest) -> None:
+    async def load_session(
+        self,
+        cwd: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | StdioMcpServer],
+        session_id: str,
+        **kwargs: Any,
+    ) -> acp.LoadSessionResponse | None:
         """Handle load session request."""
-        self.session_id = params.sessionId
+        self.session_id = session_id
         logger.info("Loaded session: {id}", id=self.session_id)
 
-    async def setSessionModel(self, params: acp.SetSessionModelRequest) -> None:
+    async def set_session_model(
+        self, model_id: str, session_id: str, **kwargs: Any
+    ) -> acp.SetSessionModelResponse | None:
         """Handle set session model request."""
-        logger.warning("Set session model: {model}", model=params.modelId)
+        logger.warning("Set session model: {model}", model=model_id)
 
-    async def setSessionMode(
-        self, params: acp.SetSessionModeRequest
+    async def set_session_mode(
+        self, mode_id: str, session_id: str, **kwargs: Any
     ) -> acp.SetSessionModeResponse | None:
         """Handle set session mode request."""
-        logger.warning("Set session mode: {mode}", mode=params.modeId)
+        logger.warning("Set session mode: {mode}", mode=mode_id)
         return None
 
-    async def extMethod(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Handle extension method."""
         logger.warning("Unsupported extension method: {method}", method=method)
         return {}
 
-    async def extNotification(self, method: str, params: dict[str, Any]) -> None:
+    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         """Handle extension notification."""
         logger.warning("Unsupported extension notification: {method}", method=method)
 
-    async def prompt(self, params: acp.PromptRequest) -> acp.PromptResponse:
+    async def prompt(
+        self,
+        prompt: list[
+            TextContentBlock
+            | ImageContentBlock
+            | AudioContentBlock
+            | ResourceContentBlock
+            | EmbeddedResourceContentBlock
+        ],
+        session_id: str,
+        **kwargs: Any,
+    ) -> acp.PromptResponse:
         """Handle prompt request with streaming support."""
         # Extract text from prompt content blocks
         prompt_text = "\n".join(
-            block.text for block in params.prompt if isinstance(block, acp.schema.TextContentBlock)
+            block.text for block in prompt if isinstance(block, acp.schema.TextContentBlock)
         )
 
         if not prompt_text:
@@ -147,7 +193,7 @@ class ACPAgent:
         self.run_state = _RunState()
         try:
             await run_soul(self.soul, prompt_text, self._stream_events, self.run_state.cancel_event)
-            return acp.PromptResponse(stopReason="end_turn")
+            return acp.PromptResponse(stop_reason="end_turn")
         except LLMNotSet:
             logger.error("LLM not set")
             raise acp.RequestError.internal_error({"error": "LLM not set"}) from None
@@ -156,19 +202,19 @@ class ACPAgent:
             raise acp.RequestError.internal_error({"error": f"LLM provider error: {e}"}) from e
         except MaxStepsReached as e:
             logger.warning("Max steps reached: {n}", n=e.n_steps)
-            return acp.PromptResponse(stopReason="max_turn_requests")
+            return acp.PromptResponse(stop_reason="max_turn_requests")
         except RunCancelled:
             logger.info("Prompt cancelled by user")
-            return acp.PromptResponse(stopReason="cancelled")
+            return acp.PromptResponse(stop_reason="cancelled")
         except BaseException as e:
             logger.exception("Unknown error:")
             raise acp.RequestError.internal_error({"error": f"Unknown error: {e}"}) from e
         finally:
             self.run_state = None
 
-    async def cancel(self, params: acp.CancelNotification) -> None:
+    async def cancel(self, session_id: str, **kwargs: Any) -> None:
         """Handle cancel notification."""
-        logger.info("Cancel for session: {id}", id=params.sessionId)
+        logger.info("Cancel for session: {id}", id=session_id)
 
         if self.run_state is None:
             logger.warning("No running prompt to cancel")
@@ -215,14 +261,12 @@ class ACPAgent:
         if not self.session_id:
             return
 
-        await self.connection.sessionUpdate(
-            acp.SessionNotification(
-                sessionId=self.session_id,
-                update=acp.schema.AgentThoughtChunk(
-                    content=acp.schema.TextContentBlock(type="text", text=think),
-                    sessionUpdate="agent_thought_chunk",
-                ),
-            )
+        await self.connection.session_update(
+            session_id=self.session_id,
+            update=acp.schema.AgentThoughtChunk(
+                content=acp.schema.TextContentBlock(type="text", text=think),
+                session_update="agent_thought_chunk",
+            ),
         )
 
     async def _send_text(self, text: str):
@@ -230,14 +274,12 @@ class ACPAgent:
         if not self.session_id:
             return
 
-        await self.connection.sessionUpdate(
-            acp.SessionNotification(
-                sessionId=self.session_id,
-                update=acp.schema.AgentMessageChunk(
-                    content=acp.schema.TextContentBlock(type="text", text=text),
-                    sessionUpdate="agent_message_chunk",
-                ),
-            )
+        await self.connection.session_update(
+            session_id=self.session_id,
+            update=acp.schema.AgentMessageChunk(
+                content=acp.schema.TextContentBlock(type="text", text=text),
+                session_update="agent_message_chunk",
+            ),
         )
 
     async def _send_tool_call(self, tool_call: ToolCall):
@@ -251,22 +293,20 @@ class ACPAgent:
         self.run_state.tool_calls[tool_call.id] = state
         self.run_state.last_tool_call = state
 
-        await self.connection.sessionUpdate(
-            acp.SessionNotification(
-                sessionId=self.session_id,
-                update=acp.schema.ToolCallStart(
-                    sessionUpdate="tool_call",
-                    toolCallId=state.acp_tool_call_id,
-                    title=state.get_title(),
-                    status="in_progress",
-                    content=[
-                        acp.schema.ContentToolCallContent(
-                            type="content",
-                            content=acp.schema.TextContentBlock(type="text", text=state.args),
-                        )
-                    ],
-                ),
-            )
+        await self.connection.session_update(
+            session_id=self.session_id,
+            update=acp.schema.ToolCallStart(
+                session_update="tool_call",
+                tool_call_id=state.acp_tool_call_id,
+                title=state.get_title(),
+                status="in_progress",
+                content=[
+                    acp.schema.ContentToolCallContent(
+                        type="content",
+                        content=acp.schema.TextContentBlock(type="text", text=state.args),
+                    )
+                ],
+            ),
         )
         logger.debug("Sent tool call: {name}", name=tool_call.function.name)
 
@@ -281,8 +321,8 @@ class ACPAgent:
 
         # Update the tool call with new content and title
         update = acp.schema.ToolCallProgress(
-            sessionUpdate="tool_call_update",
-            toolCallId=self.run_state.last_tool_call.acp_tool_call_id,
+            session_update="tool_call_update",
+            tool_call_id=self.run_state.last_tool_call.acp_tool_call_id,
             title=self.run_state.last_tool_call.get_title(),
             status="in_progress",
             content=[
@@ -295,9 +335,7 @@ class ACPAgent:
             ],
         )
 
-        await self.connection.sessionUpdate(
-            acp.SessionNotification(sessionId=self.session_id, update=update)
-        )
+        await self.connection.session_update(session_id=self.session_id, update=update)
         logger.debug("Sent tool call update: {delta}", delta=part.arguments_part[:50])
 
     async def _send_tool_result(self, result: ToolResult):
@@ -315,17 +353,15 @@ class ACPAgent:
             return
 
         update = acp.schema.ToolCallProgress(
-            sessionUpdate="tool_call_update",
-            toolCallId=state.acp_tool_call_id,
+            session_update="tool_call_update",
+            tool_call_id=state.acp_tool_call_id,
             status="failed" if is_error else "completed",
         )
 
         if state.tool_call.function.name == "SetTodoList" and not is_error:
             update.content = _tool_result_to_acp_content(tool_result)
 
-        await self.connection.sessionUpdate(
-            acp.SessionNotification(sessionId=self.session_id, update=update)
-        )
+        await self.connection.session_update(session_id=self.session_id, update=update)
 
         logger.debug("Sent tool result: {id}", id=result.tool_call_id)
 
@@ -344,10 +380,10 @@ class ACPAgent:
             return
 
         # Create permission request with options
-        permission_request = acp.RequestPermissionRequest(
-            sessionId=self.session_id,
-            toolCall=acp.schema.ToolCall(
-                toolCallId=state.acp_tool_call_id,
+        permission_request = dict(
+            session_id=self.session_id,
+            tool_call=acp.schema.ToolCall(
+                tool_call_id=state.acp_tool_call_id,
                 content=[
                     acp.schema.ContentToolCallContent(
                         type="content",
@@ -360,17 +396,17 @@ class ACPAgent:
             ),
             options=[
                 acp.schema.PermissionOption(
-                    optionId="approve",
+                    option_id="approve",
                     name="Approve once",
                     kind="allow_once",
                 ),
                 acp.schema.PermissionOption(
-                    optionId="approve_for_session",
+                    option_id="approve_for_session",
                     name="Approve for this session",
                     kind="allow_always",
                 ),
                 acp.schema.PermissionOption(
-                    optionId="reject",
+                    option_id="reject",
                     name="Reject",
                     kind="reject_once",
                 ),
@@ -380,16 +416,16 @@ class ACPAgent:
         try:
             # Send permission request and wait for response
             logger.debug("Requesting permission for action: {action}", action=request.action)
-            response = await self.connection.requestPermission(permission_request)
+            response = await self.connection.request_permission(**permission_request)
             logger.debug("Received permission response: {response}", response=response)
 
             # Process the outcome
             if isinstance(response.outcome, acp.schema.AllowedOutcome):
                 # selected
-                if response.outcome.optionId == "approve":
+                if response.outcome.option_id == "approve":
                     logger.debug("Permission granted for: {action}", action=request.action)
                     request.resolve(ApprovalResponse.APPROVE)
-                elif response.outcome.optionId == "approve_for_session":
+                elif response.outcome.option_id == "approve_for_session":
                     logger.debug("Permission granted for session: {action}", action=request.action)
                     request.resolve(ApprovalResponse.APPROVE_FOR_SESSION)
                 else:
@@ -459,19 +495,7 @@ class ACPServer:
         """Run the ACP server."""
         logger.info("Starting ACP server on stdio")
 
-        # Get stdio streams
-        reader, writer = await acp.stdio_streams()
-
-        # Create connection - the library handles all JSON-RPC details!
-        _ = acp.AgentSideConnection(
-            lambda conn: ACPAgent(self.soul, conn),
-            writer,
-            reader,
-        )
-
-        logger.info("ACP server ready")
-
-        # Keep running - connection handles everything
-        await asyncio.Event().wait()
+        agent = ACPAgent(self.soul)
+        await acp.run_agent(agent)
 
         return True
